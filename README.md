@@ -1,6 +1,6 @@
-# Extension Chrome - AREDL & Pointercrate Stats Sync
+# Extension Chrome & Firefox - AREDL & Pointercrate Stats Sync
 
-Cette extension Chrome vous permet de synchroniser vos niveaux complétés et statistiques personnelles depuis votre Google Spreadsheet avec les sites **[aredl.net](https://aredl.net)** et **[pointercrate.com](https://pointercrate.com)**.
+Cette extension pour navigateur (compatible Chrome, Firefox, Edge, Brave, Opera) vous permet de synchroniser vos niveaux complétés et statistiques personnelles depuis votre Google Spreadsheet avec les sites **[aredl.net](https://aredl.net)** et **[pointercrate.com](https://pointercrate.com)**.
 
 ## Caractéristiques
 
@@ -18,16 +18,23 @@ Cette extension Chrome vous permet de synchroniser vos niveaux complétés et st
 
 ## Installation
 
-1. Téléchargez ou clonez ce dépôt sur votre machine.
-2. Ouvrez Google Chrome et accédez à `chrome://extensions/`.
-3. Activez le **Mode développeur** (interrupteur en haut à droite).
-4. Cliquez sur **Charger l'extension non empaquetée** (ou rechargez l'extension si déjà installée).
-5. Sélectionnez le dossier `aredl-extension`.
+### Sur Mozilla Firefox
+1. Ouvrez Firefox et tapez `about:debugging#/runtime/this-firefox` dans la barre d'adresses.
+2. Cliquez sur **Charger un module complémentaire temporaire...** (*Load Temporary Add-on...*).
+3. Parcourez vos fichiers et sélectionnez le fichier `manifest.json` à la racine du dossier `aredl-extension`.
+4. L'extension est immédiatement active !
+
+### Sur Google Chrome / Chromium (Brave, Edge, Opera)
+1. Ouvrez Chrome et accédez à `chrome://extensions/`.
+2. Activez le **Mode développeur** (interrupteur en haut à droite).
+3. Cliquez sur **Charger l'extension non empaquetée**.
+4. Sélectionnez le dossier `aredl-extension`.
 
 ## Utilisation
 
-1. Cliquez sur l'icône de l'extension dans la barre d'outils de Chrome.
+1. Cliquez sur l'icône de l'extension dans la barre d'outils du navigateur.
 2. Collez l'URL de votre Google Spreadsheet (si différente de l'URL par défaut).
 3. Cliquez sur **Synchroniser**.
 4. Naviguez sur [aredl.net](https://aredl.net) ou [pointercrate.com/demonlist/statsviewer/](https://pointercrate.com/demonlist/statsviewer/) pour voir vos accomplissements en direct !
+
 

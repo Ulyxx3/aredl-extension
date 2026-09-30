@@ -1,4 +1,5 @@
 (function() {
+  const extAPI = typeof browser !== "undefined" && browser.runtime ? browser : chrome;
   console.log("[Pointercrate Extension] Initialisation");
 
   const USER_NAME = "Ulyxx3";
@@ -44,17 +45,20 @@
     return Math.round(score * 100) / 100;
   }
 
-  function loadStoredStats() {
-    chrome.storage.local.get(["aredlCompletedLevels"], (result) => {
-      if (result.aredlCompletedLevels) {
+  async function loadStoredStats() {
+    try {
+      const result = await extAPI.storage.local.get(["aredlCompletedLevels"]);
+      if (result && result.aredlCompletedLevels) {
         completedLevelsMap = result.aredlCompletedLevels;
         runEnhancements();
       }
-    });
+    } catch (e) {
+      console.error("[Pointercrate Extension] Erreur chargement stats :", e);
+    }
   }
 
-  chrome.runtime.onMessage.addListener((request) => {
-    if (request.action === "RELOAD_STATS") {
+  extAPI.runtime.onMessage.addListener((request) => {
+    if (request && request.action === "RELOAD_STATS") {
       loadStoredStats();
     }
   });

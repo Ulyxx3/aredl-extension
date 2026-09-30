@@ -4,7 +4,8 @@
   "version": "1.0.0",
   "description": "Affiche vos niveaux complétés et vos statistiques personnelles de Google Sheets directement sur AREDL.",
   "permissions": [
-    "storage"
+    "storage",
+    "tabs"
   ],
   "host_permissions": [
     "https://docs.google.com/*",
@@ -12,6 +13,12 @@
     "https://pointercrate.com/*",
     "https://cf-worker.finite-weeb.xyz/*"
   ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "aredl-stats-sync@ulyxx",
+      "strict_min_version": "109.0"
+    }
+  },
   "action": {
     "default_popup": "popup/popup.html"
   },

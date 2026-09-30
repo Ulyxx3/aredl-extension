@@ -1,19 +1,23 @@
 (function() {
+  const extAPI = typeof browser !== "undefined" && browser.runtime ? browser : chrome;
   let completedLevelsMap = {};
 
-  // Charger les données depuis chrome.storage
-  function loadStats() {
-    chrome.storage.local.get(["aredlCompletedLevels"], (result) => {
-      if (result.aredlCompletedLevels) {
+  // Charger les données depuis le storage
+  async function loadStats() {
+    try {
+      const result = await extAPI.storage.local.get(["aredlCompletedLevels"]);
+      if (result && result.aredlCompletedLevels) {
         completedLevelsMap = result.aredlCompletedLevels;
         updateUI();
       }
-    });
+    } catch (e) {
+      console.error("[AREDL Extension] Erreur lors du chargement des statistiques :", e);
+    }
   }
 
   // Recevoir les messages du popup si une synchro survient
-  chrome.runtime.onMessage.addListener((request) => {
-    if (request.action === "RELOAD_STATS") {
+  extAPI.runtime.onMessage.addListener((request) => {
+    if (request && request.action === "RELOAD_STATS") {
       loadStats();
     }
   });
