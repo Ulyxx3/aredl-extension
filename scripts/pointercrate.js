@@ -4,11 +4,37 @@
   const USER_NAME = "Ulyxx3";
   const USER_NATIONALITY = "FR";
   const USER_NATIONALITY_NAME = "France";
-  const USER_SUBDIVISION = "Provence-Alpes-Côte d'Azur";
+  const USER_CONTINENT = "Europe";
+  const DEMONS_CACHE_KEY = "pc_ext_all_demons_v1";
+  const DEMONS_CACHE_TTL_MS = 10 * 60 * 1000;
 
   let completedLevelsMap = {};
-  let demonListCache = null;
-  let scoreCache = null;
+  let listInfoPromise = null;
+  let allDemonsPromise = null;
+  const rankEstimateCache = new Map();
+  let latestStats = null;
+  let lastComputedKey = null;
+  let isSettingUpStatsViewer = false;
+
+  function getActiveList() {
+    return window.location.pathname.startsWith("/ratedplus") ? "ratedplus" : "demonlist";
+  }
+
+  function isIndividualStatsViewer() {
+    return (
+      window.location.pathname.includes("/statsviewer") &&
+      !window.location.pathname.includes("/nations")
+    );
+  }
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
 
   function normalizeName(name) {
     if (!name) return "";
@@ -18,7 +44,25 @@
       .trim();
   }
 
-  // 🧮 FORMULE OFFICIELLE EXACTE DE DEMONTHEORIZER (2024 onwards)
+  function stripClanTag(name) {
+    return (name || "").replace(/^\[[^\]]+\]\s*/, "").trim().toLowerCase();
+  }
+
+  function matchesCreatorHint(demon, hint) {
+    if (!hint) return false;
+    const pubRaw = (demon.publisher && demon.publisher.name ? demon.publisher.name : "").trim().toLowerCase();
+    const verRaw = (demon.verifier && demon.verifier.name ? demon.verifier.name : "").trim().toLowerCase();
+    const pubClean = stripClanTag(pubRaw);
+    const verClean = stripClanTag(verRaw);
+    return (
+      (pubClean && (pubClean === hint || pubClean.includes(hint))) ||
+      (verClean && (verClean === hint || verClean.includes(hint))) ||
+      (pubRaw && pubRaw.includes(hint)) ||
+      (verRaw && verRaw.includes(hint))
+    );
+  }
+
+  // 🧮 FORMULE OFFICIELLE EXACTE DE DEMONTHEORIZER / POINTERCRATE (2024 onwards)
   function calculateDemonPoints(position, progress = 100, requirement = 100) {
     if (!position || position > 150 || position < 1) return 0;
     if (progress > 100) progress = 100;
@@ -41,13 +85,15 @@
       score = (score * Math.pow(5, ((progress - requirement) / (100 - requirement)))) / 10;
     }
 
-    return Math.round(score * 100) / 100;
+    return score;
   }
 
   function loadStoredStats() {
     chrome.storage.local.get(["aredlCompletedLevels"], (result) => {
       if (result.aredlCompletedLevels) {
         completedLevelsMap = result.aredlCompletedLevels;
+        lastComputedKey = null;
+        latestStats = null;
         runEnhancements();
       }
     });
@@ -55,75 +101,295 @@
 
   chrome.runtime.onMessage.addListener((request) => {
     if (request.action === "RELOAD_STATS") {
+      rankEstimateCache.clear();
       loadStoredStats();
     }
   });
 
-  async function fetchDemonList() {
-    if (demonListCache) return demonListCache;
-    try {
-      // Endpoint Pointercrate v2 avec pagination exacte DemonTheorizer (pageSize 75, totalSize 150)
-      const [res1, res2] = await Promise.all([
-        fetch("https://pointercrate.com/api/v2/demons/listed/?limit=75&after=0"),
-        fetch("https://pointercrate.com/api/v2/demons/listed/?limit=75&after=75")
-      ]);
-
-      let list = [];
-      if (res1.ok) {
-        const d1 = await res1.json();
-        list = list.concat(d1);
-      }
-      if (res2.ok) {
-        const d2 = await res2.json();
-        list = list.concat(d2);
-      }
-
-      // S'assurer de ne garder strictement que le Top 150 (position <= 150)
-      list = list.filter(d => d.position <= 150);
-
-      if (list.length > 0) {
-        demonListCache = list;
-        return demonListCache;
-      }
-    } catch (e) {
-      console.warn("[Pointercrate Extension] Erreur API demons v2, fallback v1...");
-    }
-
-    try {
-      const res = await fetch("https://pointercrate.com/api/v1/demons/listed?limit=150");
-      if (res.ok) {
-        const d = await res.json();
-        demonListCache = d.filter(item => item.position <= 150);
-        return demonListCache;
-      }
-    } catch (e) {
-      console.error("[Pointercrate Extension] Erreur API demons :", e);
-    }
-    return [];
+  function fetchListInformation() {
+    if (listInfoPromise) return listInfoPromise;
+    listInfoPromise = fetch("https://pointercrate.com/api/v1/list_information/")
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload) => {
+        const info = payload && payload.data ? payload.data : payload;
+        return {
+          list_size: Number(info && info.list_size) || 75,
+          extended_list_size: Number(info && info.extended_list_size) || 150
+        };
+      })
+      .catch((err) => {
+        console.warn("[Pointercrate Extension] Erreur list_information, fallback 75/150:", err);
+        return { list_size: 75, extended_list_size: 150 };
+      });
+    return listInfoPromise;
   }
 
-  async function fetchLeaderboardCache() {
-    if (scoreCache) return scoreCache;
+  async function fetchDemonsPage(after) {
+    const res = await fetch(`https://pointercrate.com/api/v2/demons/listed/?limit=100&after=${after}`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} on demons/listed after=${after}`);
+    }
+    return res.json();
+  }
+
+  async function fetchAllPointercrateDemons() {
     try {
-      const res = await fetch("https://cf-worker.finite-weeb.xyz/rankcache/pointercrate/leaderboard");
-      if (res.ok) {
-        scoreCache = await res.json();
-        return scoreCache;
+      const rawCached = sessionStorage.getItem(DEMONS_CACHE_KEY);
+      if (rawCached) {
+        const parsed = JSON.parse(rawCached);
+        if (parsed && Array.isArray(parsed.demons) && Date.now() - parsed.timestamp < DEMONS_CACHE_TTL_MS) {
+          return parsed.demons;
+        }
       }
     } catch (e) {
-      console.warn("[Pointercrate Extension] Fallback ranking API:", e);
+      // sessionStorage unavailable or corrupted
     }
 
-    try {
-      const res = await fetch("https://pointercrate.com/api/v1/players/ranking?limit=250");
-      if (res.ok) {
-        scoreCache = await res.json();
-        return scoreCache;
+    if (allDemonsPromise) return allDemonsPromise;
+
+    allDemonsPromise = (async () => {
+      try {
+        const initialOffsets = [0, 100, 200, 300, 400, 500, 600, 700];
+        const pages = await Promise.all(
+          initialOffsets.map((offset) => fetchDemonsPage(offset).catch(() => []))
+        );
+
+        const byId = new Map();
+        let lastNonEmptyPage = [];
+        for (const page of pages) {
+          if (Array.isArray(page) && page.length > 0) {
+            lastNonEmptyPage = page;
+            for (const d of page) {
+              if (d && d.id != null) byId.set(d.id, d);
+            }
+          }
+        }
+
+        // Continue sequentially if the list has grown past 800 demons
+        while (lastNonEmptyPage.length >= 100) {
+          const nextAfter = lastNonEmptyPage[lastNonEmptyPage.length - 1].position;
+          const nextPage = await fetchDemonsPage(nextAfter).catch(() => []);
+          if (!Array.isArray(nextPage) || nextPage.length === 0) break;
+          for (const d of nextPage) {
+            if (d && d.id != null) byId.set(d.id, d);
+          }
+          lastNonEmptyPage = nextPage;
+          if (nextPage.length < 100) break;
+        }
+
+        const allDemons = Array.from(byId.values()).sort((a, b) => a.position - b.position);
+        if (allDemons.length > 0) {
+          try {
+            sessionStorage.setItem(
+              DEMONS_CACHE_KEY,
+              JSON.stringify({ timestamp: Date.now(), demons: allDemons })
+            );
+          } catch (e) {
+            // ignore storage quota errors
+          }
+          return allDemons;
+        }
+      } catch (e) {
+        console.error("[Pointercrate Extension] Erreur récupération complète des démons :", e);
       }
-    } catch (e) {
-      console.error("[Pointercrate Extension] Erreur API rankings :", e);
+      allDemonsPromise = null;
+      return [];
+    })();
+
+    return allDemonsPromise;
+  }
+
+  function matchCompletedDemons(completedMap, allDemons, activeList, listInfo) {
+    const getPos = (d) => (activeList === "demonlist" ? d.rated_position : d.position);
+    const eligible = (
+      activeList === "demonlist"
+        ? allDemons.filter((d) => d.rated_position != null)
+        : allDemons.slice()
+    ).sort((a, b) => getPos(a) - getPos(b));
+
+    const byExactName = new Map();
+    const byLowerName = new Map();
+
+    for (const d of eligible) {
+      const exactKey = (d.name || "").trim();
+      const lowerKey = exactKey.toLowerCase();
+      if (!exactKey) continue;
+
+      if (!byExactName.has(exactKey)) byExactName.set(exactKey, []);
+      byExactName.get(exactKey).push(d);
+
+      if (!byLowerName.has(lowerKey)) byLowerName.set(lowerKey, []);
+      byLowerName.get(lowerKey).push(d);
     }
-    return [];
+
+    const matchedIds = new Set();
+    const mainDemons = [];
+    const extendedDemons = [];
+    const legacyDemons = [];
+    const allDemonsProcessed = [];
+    let totalPoints = 0;
+
+    for (const [key, entry] of Object.entries(completedMap)) {
+      const rawName = (entry && entry.name ? entry.name : key).trim();
+      if (!rawName) continue;
+
+      let matched = null;
+      const parenMatch = rawName.match(/^(.+?)\s*\(([^)]+)\)\s*$/);
+
+      if (parenMatch) {
+        const directLower = byLowerName.get(rawName.toLowerCase());
+        if (directLower && directLower.length > 0) {
+          matched = directLower[0];
+        } else {
+          const baseLower = parenMatch[1].trim().toLowerCase();
+          const creatorHint = parenMatch[2].trim().toLowerCase();
+          const candidates = byLowerName.get(baseLower) || [];
+          matched = candidates.find((d) => matchesCreatorHint(d, creatorHint)) || null;
+        }
+      } else {
+        const exactMatches = byExactName.get(rawName);
+        if (exactMatches && exactMatches.length > 0) {
+          matched = exactMatches[0];
+        } else {
+          const lowerMatches = byLowerName.get(rawName.toLowerCase());
+          if (lowerMatches && lowerMatches.length > 0) {
+            matched = lowerMatches[0];
+          }
+        }
+      }
+
+      if (!matched || matchedIds.has(matched.id)) continue;
+      matchedIds.add(matched.id);
+
+      const pos = getPos(matched);
+      const isMain = pos <= listInfo.list_size;
+      const isExtended = pos > listInfo.list_size && pos <= listInfo.extended_list_size;
+      const isLegacy = pos > listInfo.extended_list_size;
+      const points = pos <= listInfo.extended_list_size
+        ? calculateDemonPoints(pos, 100, matched.requirement || 100)
+        : 0;
+
+      const demonData = {
+        id: matched.id,
+        name: matched.name,
+        position: pos,
+        points,
+        isMain,
+        isExtended,
+        isLegacy
+      };
+
+      allDemonsProcessed.push(demonData);
+      if (isMain) {
+        mainDemons.push(demonData);
+      } else if (isExtended) {
+        extendedDemons.push(demonData);
+      } else {
+        legacyDemons.push(demonData);
+      }
+      totalPoints += points;
+    }
+
+    const sortedByPosition = [...allDemonsProcessed].sort((a, b) => a.position - b.position);
+    const hardestDemon = sortedByPosition.length > 0 ? sortedByPosition[0] : null;
+
+    return {
+      totalPoints,
+      mainDemons,
+      extendedDemons,
+      legacyDemons,
+      allDemonsProcessed,
+      hardestDemon
+    };
+  }
+
+  async function fetchRankingPage(activeList, offset) {
+    const res = await fetch(
+      `https://pointercrate.com/api/v1/players/ranking/?list=${activeList}&limit=100&after=${offset}`
+    );
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} on players/ranking after=${offset}`);
+    }
+    return res.json();
+  }
+
+  function estimateRankOnPointercrate(totalPoints, activeList) {
+    if (!totalPoints || totalPoints <= 0) return Promise.resolve(null);
+
+    const cacheKey = `${activeList}:${totalPoints.toFixed(6)}`;
+    if (rankEstimateCache.has(cacheKey)) {
+      return rankEstimateCache.get(cacheKey);
+    }
+
+    const promise = (async () => {
+      try {
+        const target = Math.round(totalPoints * 1e6);
+        const scoreOf = (p) => Math.round((p && p.score ? p.score : 0) * 1e6);
+
+        let lo = 0;
+        let hi = 45;
+        let bestAbovePage = null;
+        let lastLowerPage = null;
+
+        while (hi <= 500) {
+          const probe = await fetchRankingPage(activeList, hi * 100);
+          if (!Array.isArray(probe) || probe.length === 0) {
+            break;
+          }
+          if (scoreOf(probe[probe.length - 1]) <= target) {
+            break;
+          }
+          lastLowerPage = { offset: hi * 100, page: probe };
+          lo = hi + 1;
+          if (hi === 500) {
+            hi = 501;
+            break;
+          }
+          hi = Math.min(hi * 2, 500);
+        }
+
+        while (lo <= hi) {
+          const mid = Math.floor((lo + hi) / 2);
+          const page = await fetchRankingPage(activeList, mid * 100);
+
+          if (!Array.isArray(page) || page.length === 0) {
+            hi = mid - 1;
+            continue;
+          }
+
+          if (scoreOf(page[0]) <= target) {
+            if (mid === 0) {
+              return page[0].rank || 1;
+            }
+            bestAbovePage = { offset: mid * 100, page };
+            hi = mid - 1;
+          } else if (scoreOf(page[page.length - 1]) > target) {
+            lastLowerPage = { offset: mid * 100, page };
+            lo = mid + 1;
+          } else {
+            for (let i = 0; i < page.length; i++) {
+              if (scoreOf(page[i]) <= target) {
+                return page[i].rank || (mid * 100 + i + 1);
+              }
+            }
+            break;
+          }
+        }
+
+        if (bestAbovePage) {
+          return bestAbovePage.page[0].rank || (bestAbovePage.offset + 1);
+        }
+        if (lastLowerPage) {
+          return lastLowerPage.offset + lastLowerPage.page.length + 1;
+        }
+      } catch (e) {
+        console.warn("[Pointercrate Extension] Erreur estimation du rang:", e);
+      }
+      return null;
+    })();
+
+    rankEstimateCache.set(cacheKey, promise);
+    return promise;
   }
 
   // 1. SURLIGNAGE DEMONLIST PRINCIPALE
@@ -165,113 +431,164 @@
 
   // 2. STATS VIEWER
   async function setupStatsViewer() {
-    if (!window.location.href.includes("statsviewer")) return;
+    if (!isIndividualStatsViewer()) return;
     if (Object.keys(completedLevelsMap).length === 0) return;
 
-    const demons = await fetchDemonList();
-    const leaderboard = await fetchLeaderboardCache();
+    const activeList = getActiveList();
+    const computeKey = `${activeList}:${Object.keys(completedLevelsMap).length}`;
 
-    const mainDemons = [];
-    const extendedDemons = [];
-    const legacyDemons = [];
-    const allDemonsProcessed = [];
-    let totalPoints = 0;
-
-    const listedDemonsMap = {};
-    demons.forEach(d => {
-      listedDemonsMap[normalizeName(d.name)] = d;
-    });
-
-    demons.forEach(demon => {
-      const norm = normalizeName(demon.name);
-      if (completedLevelsMap[norm]) {
-        const pts = calculateDemonPoints(demon.position, 100, demon.requirement || 100);
-        const demonData = {
-          id: demon.id,
-          name: demon.name,
-          position: demon.position,
-          points: pts,
-          isMain: demon.position <= 75,
-          isExtended: demon.position > 75 && demon.position <= 150,
-          isLegacy: false
-        };
-        allDemonsProcessed.push(demonData);
-        if (demonData.isMain) {
-          mainDemons.push(demonData);
-        } else {
-          extendedDemons.push(demonData);
-        }
-        totalPoints += pts;
-      }
-    });
-
-    Object.keys(completedLevelsMap).forEach(normKey => {
-      if (!listedDemonsMap[normKey]) {
-        const originalName = completedLevelsMap[normKey].name || normKey;
-        const legacyData = {
-          id: null,
-          name: originalName,
-          position: 9999,
-          points: 0,
-          isMain: false,
-          isExtended: false,
-          isLegacy: true
-        };
-        allDemonsProcessed.push(legacyData);
-        legacyDemons.push(legacyData);
-      }
-    });
-
-    totalPoints = Math.round(totalPoints * 100) / 100;
-
-    let estimatedRank = 1;
-    if (leaderboard && leaderboard.length > 0) {
-      for (let i = 0; i < leaderboard.length; i++) {
-        const entryScore = leaderboard[i].score || 0;
-        if (totalPoints < entryScore) {
-          estimatedRank = (leaderboard[i].rank || (i + 1)) + 1;
-        } else {
-          break;
-        }
-      }
+    if (latestStats && lastComputedKey === computeKey) {
+      injectUserInSelectionList(latestStats);
+      bindSearchFilter();
+      return;
     }
 
-    const topRanked = [...mainDemons, ...extendedDemons].sort((a, b) => a.position - b.position);
-    const hardestName = topRanked.length > 0 ? topRanked[0].name : "None";
-    const hardestPos = topRanked.length > 0 ? topRanked[0].position : null;
+    if (isSettingUpStatsViewer) return;
+    isSettingUpStatsViewer = true;
 
-    const statsSummary = {
-      rank: estimatedRank,
-      score: totalPoints,
-      hardest: hardestName,
-      hardestPosition: hardestPos,
-      mainCount: mainDemons.length,
-      extendedCount: extendedDemons.length,
-      legacyCount: legacyDemons.length,
-      allDemons: allDemonsProcessed
+    try {
+      const [listInfo, allDemons] = await Promise.all([
+        fetchListInformation(),
+        fetchAllPointercrateDemons()
+      ]);
+
+      if (!allDemons || allDemons.length === 0) return;
+
+      const matched = matchCompletedDemons(completedLevelsMap, allDemons, activeList, listInfo);
+      const estimatedRank = await estimateRankOnPointercrate(matched.totalPoints, activeList);
+
+      latestStats = {
+        activeList,
+        rank: estimatedRank,
+        score: matched.totalPoints,
+        hardestDemon: matched.hardestDemon,
+        mainCount: matched.mainDemons.length,
+        extendedCount: matched.extendedDemons.length,
+        legacyCount: matched.legacyDemons.length,
+        mainDemons: matched.mainDemons,
+        extendedDemons: matched.extendedDemons,
+        legacyDemons: matched.legacyDemons,
+        allDemons: matched.allDemonsProcessed
+      };
+      lastComputedKey = computeKey;
+
+      injectUserInSelectionList(latestStats);
+      bindSearchFilter();
+    } finally {
+      isSettingUpStatsViewer = false;
+    }
+  }
+
+  function getStatsViewerFilters() {
+    const nationInput = document.querySelector('#statsviewer > h2 .dropdown-menu input');
+    const nationVal = nationInput
+      ? (nationInput.value || nationInput.dataset.default || "International").trim().toLowerCase()
+      : "international";
+
+    const continentInput = document.querySelector('#continent-dropdown input');
+    const continentVal = continentInput
+      ? (continentInput.value || continentInput.dataset.default || "All").trim().toLowerCase()
+      : "all";
+
+    const searchInput = document.querySelector('#stats-viewer-pagination input');
+    const searchVal = searchInput ? searchInput.value.trim().toLowerCase() : "";
+
+    return { nationVal, continentVal, searchVal };
+  }
+
+  function matchesActiveFilters(filters) {
+    const nationOk =
+      filters.nationVal === "" ||
+      filters.nationVal === "international" ||
+      filters.nationVal === USER_NATIONALITY_NAME.toLowerCase() ||
+      filters.nationVal === USER_NATIONALITY.toLowerCase();
+
+    const continentOk =
+      filters.continentVal === "" ||
+      filters.continentVal === "all" ||
+      filters.continentVal === USER_CONTINENT.toLowerCase();
+
+    const searchOk =
+      filters.searchVal === "" ||
+      USER_NAME.toLowerCase().includes(filters.searchVal);
+
+    return nationOk && continentOk && searchOk;
+  }
+
+  function parseListItemStats(li) {
+    const rankEl = li.querySelector('b');
+    const scoreEl = li.querySelector('i');
+    const rankMatch = rankEl ? rankEl.textContent.match(/#(\d+)/) : null;
+    const scoreVal = scoreEl ? parseFloat(scoreEl.textContent) : NaN;
+    return {
+      rank: rankMatch ? parseInt(rankMatch[1], 10) : null,
+      score: Number.isFinite(scoreVal) ? scoreVal : 0
     };
-
-    injectUserInSelectionList(statsSummary);
-    bindSearchFilter();
-    hookDemonSortingChange(statsSummary);
   }
 
   // 3. INJECTION DANS UL.SELECTION-LIST (EXACT NATIVE LI FORMAT)
   function injectUserInSelectionList(stats) {
+    if (!stats) return;
     const selectionList = document.querySelector('ul.selection-list');
     if (!selectionList) return;
 
-    let userLi = document.getElementById('pointercrate-user-item-ulyxx3');
+    const existingLi = document.getElementById('pointercrate-user-item-ulyxx3');
+    const filters = getStatsViewerFilters();
+
+    if (!matchesActiveFilters(filters)) {
+      if (existingLi) existingLi.remove();
+      return;
+    }
+
+    const realChildren = Array.from(selectionList.children).filter(
+      (child) => child.id !== 'pointercrate-user-item-ulyxx3'
+    );
+
+    if (filters.searchVal === "") {
+      if (realChildren.length === 0) return;
+
+      const first = parseListItemStats(realChildren[0]);
+      const last = parseListItemStats(realChildren[realChildren.length - 1]);
+
+      const inLowerBound =
+        stats.score >= last.score ||
+        realChildren.length < 50 ||
+        (stats.rank !== null && last.rank !== null && stats.rank <= last.rank);
+
+      const inUpperBound =
+        stats.score <= first.score ||
+        first.rank === 1 ||
+        (stats.rank !== null && first.rank !== null && stats.rank >= first.rank);
+
+      if (!(inLowerBound && inUpperBound)) {
+        if (existingLi) existingLi.remove();
+        return;
+      }
+    }
+
+    if (!selectionList.getAttribute('data-ulyxx-delegated')) {
+      selectionList.setAttribute('data-ulyxx-delegated', 'true');
+      selectionList.addEventListener('click', (e) => {
+        const clickedLi = e.target.closest('li');
+        if (!clickedLi || clickedLi.id === 'pointercrate-user-item-ulyxx3') return;
+        const userItem = document.getElementById('pointercrate-user-item-ulyxx3');
+        if (userItem) {
+          userItem.classList.remove('selected', 'active');
+        }
+      });
+    }
+
+    let userLi = existingLi;
+    const rankPart = stats.rank !== null ? `<b>#${stats.rank} </b>` : "";
+    const desiredHtml = `<span class="flag-icon" title="${USER_NATIONALITY_NAME}" style="background-image: url(&quot;/static/demonlist/images/flags/${USER_NATIONALITY.toLowerCase()}.svg&quot;);"></span> ${rankPart}${escapeHtml(USER_NAME)}<i>${stats.score.toFixed(2)}</i>`;
+
     if (!userLi) {
       userLi = document.createElement('li');
       userLi.id = 'pointercrate-user-item-ulyxx3';
       userLi.className = 'white hover';
       userLi.setAttribute('data-id', 'custom-ulyxx3');
       userLi.setAttribute('data-name', USER_NAME.toLowerCase());
-      userLi.setAttribute('data-rank', stats.rank);
-
-      // Structure native stricte : span.flag-icon + b (#rank) + " name " + i (score)
-      userLi.innerHTML = `<span class="flag-icon" title="France" style="background-image: url(&quot;/static/demonlist/images/flags/fr.svg&quot;);"></span><b>#${stats.rank}</b> ${USER_NAME} <i>${stats.score.toFixed(2)}</i>`;
+      userLi.innerHTML = desiredHtml;
 
       userLi.addEventListener('click', (e) => {
         e.preventDefault();
@@ -282,90 +599,84 @@
         });
         userLi.classList.add('selected');
 
-        renderIntoViewerContent(stats);
+        if (latestStats) {
+          renderIntoViewerContent(latestStats);
+        }
       });
+    } else if (userLi.innerHTML !== desiredHtml) {
+      userLi.innerHTML = desiredHtml;
+    }
 
-      insertUserAtCorrectRank(selectionList, userLi, stats.rank);
+    if (stats.rank !== null) {
+      userLi.setAttribute('data-rank', String(stats.rank));
     } else {
-      if (!selectionList.contains(userLi)) {
-        insertUserAtCorrectRank(selectionList, userLi, stats.rank);
-      }
-      const bRank = userLi.querySelector('b');
-      if (bRank) bRank.textContent = `#${stats.rank}`;
-      const iScore = userLi.querySelector('i');
-      if (iScore) iScore.textContent = `${stats.score.toFixed(2)}`;
+      userLi.removeAttribute('data-rank');
+    }
+
+    insertUserAtCorrectRank(selectionList, userLi, stats);
+
+    if (userLi.classList.contains('selected')) {
+      renderIntoViewerContent(stats);
     }
   }
 
-  function insertUserAtCorrectRank(list, item, rank) {
-    const children = Array.from(list.children);
-    let inserted = false;
+  function insertUserAtCorrectRank(list, item, stats) {
+    const children = Array.from(list.children).filter((child) => child !== item);
+    let targetBeforeNode = null;
+    const userScoreFixed = stats.score.toFixed(2);
 
     for (const child of children) {
-      if (child === item) continue;
-      const text = child.innerText || "";
-      const match = text.match(/#(\d+)/);
-      if (match) {
-        const childRank = parseInt(match[1], 10);
-        if (childRank >= rank) {
-          list.insertBefore(item, child);
-          inserted = true;
-          break;
-        }
+      const childStats = parseListItemStats(child);
+      if (childStats.score < stats.score) {
+        targetBeforeNode = child;
+        break;
+      }
+      if (
+        childStats.score.toFixed(2) === userScoreFixed &&
+        stats.rank !== null &&
+        childStats.rank !== null &&
+        childStats.rank >= stats.rank
+      ) {
+        targetBeforeNode = child;
+        break;
       }
     }
 
-    if (!inserted) {
-      list.appendChild(item);
+    if (targetBeforeNode) {
+      if (item.parentElement !== list || item.nextElementSibling !== targetBeforeNode) {
+        list.insertBefore(item, targetBeforeNode);
+      }
+    } else {
+      if (item.parentElement !== list || item.nextElementSibling !== null) {
+        list.appendChild(item);
+      }
     }
   }
 
   function bindSearchFilter() {
-    const searchInput = document.querySelector('input[placeholder*="search" i], .search input, input[type="text"]');
+    const searchInput = document.querySelector('#stats-viewer-pagination input');
     if (!searchInput) return;
 
     if (searchInput.getAttribute('data-ulyxx-bound')) return;
     searchInput.setAttribute('data-ulyxx-bound', 'true');
 
     searchInput.addEventListener('input', () => {
-      const q = searchInput.value.trim().toLowerCase();
-      const userItem = document.getElementById('pointercrate-user-item-ulyxx3');
-      if (!userItem) return;
-
-      if (!q || USER_NAME.toLowerCase().includes(q) || q === 'ulyxx3' || q === 'ulyxx' || 'france'.includes(q) || 'fr'.includes(q)) {
-        userItem.style.display = 'block';
-      } else {
-        userItem.style.display = 'none';
+      if (latestStats) {
+        injectUserInSelectionList(latestStats);
+        setTimeout(() => {
+          if (latestStats) injectUserInSelectionList(latestStats);
+        }, 350);
       }
     });
   }
 
-  function hookDemonSortingChange(stats) {
-    const sortingDropdowns = document.querySelectorAll('select, .dropdown');
-    sortingDropdowns.forEach(d => {
-      if (d.getAttribute('data-sorting-hooked')) return;
-      d.setAttribute('data-sorting-hooked', 'true');
-      d.addEventListener('change', () => {
-        const userLi = document.getElementById('pointercrate-user-item-ulyxx3');
-        if (userLi && userLi.classList.contains('selected')) {
-          renderIntoViewerContent(stats);
-        }
-      });
-    });
-  }
-
-  function getActiveSortingOrder() {
-    const selects = document.querySelectorAll('select, div.dropdown');
-    for (const s of selects) {
-      const parent = s.closest('.panel, div');
-      if (parent && parent.innerText.includes('Demon Sorting')) {
-        const val = s.value || s.innerText || "";
-        if (val.toLowerCase().includes('placement') || val.toLowerCase().includes('position')) {
-          return 'placement';
-        }
-      }
-    }
-    return 'alphabetical';
+  function formatDemonHtml(demon, activeList, dontStyle = false) {
+    const url = `/${activeList}/permalink/${demon.id}/`;
+    const link = `<a href="${url}">${escapeHtml(demon.name)}</a>`;
+    if (dontStyle) return `<span>${link}</span>`;
+    if (demon.isMain) return `<b>${link}</b>`;
+    if (demon.isExtended) return `<span>${link}</span>`;
+    return `<i style="opacity: 0.5;">${link}</i>`;
   }
 
   // 4. RENDU AVEC LA STRUCTURE ET TYPOGRAPHIE 100% NATIVE DE POINTERCRATE
@@ -377,117 +688,53 @@
     const viewerWelcome = document.querySelector('.viewer-welcome');
     if (viewerWelcome) viewerWelcome.style.display = 'none';
 
-    let flexCol = viewerContent.querySelector('div.flex.col');
-    if (!flexCol) {
-      flexCol = viewerContent;
+    const playerNameEl = document.getElementById('player-name');
+    if (playerNameEl) {
+      playerNameEl.innerHTML = `<span class="flag-icon" title="${USER_NATIONALITY_NAME}" style="background-image: url(&quot;/static/demonlist/images/flags/${USER_NATIONALITY.toLowerCase()}.svg&quot;);"></span><span style="padding: 0 8px;">${escapeHtml(USER_NAME)}</span><span></span>`;
     }
 
-    const sorting = getActiveSortingOrder();
-    const sortedDemons = [...stats.allDemons];
+    const rankEl = document.getElementById('rank');
+    if (rankEl) rankEl.textContent = stats.rank !== null ? String(stats.rank) : "-";
 
-    if (sorting === 'placement') {
-      sortedDemons.sort((a, b) => a.position - b.position || a.name.localeCompare(b.name));
-    } else {
-      sortedDemons.sort((a, b) => a.name.localeCompare(b.name));
+    const scoreEl = document.getElementById('score');
+    if (scoreEl) scoreEl.textContent = stats.score.toFixed(2);
+
+    const statsEl = document.getElementById('stats');
+    if (statsEl) {
+      statsEl.textContent = `${stats.mainCount} Main, ${stats.extendedCount} Extended, ${stats.legacyCount} Legacy`;
     }
 
-    // Typographie exacte Pointercrate DOM :
-    // - Wrapper : <span id="beaten">
-    // - Main (<=75) : <b><a href="...">Nom</a></b> (les CSS .stats-container b appliquent font-size: 110% et font-weight: bolder)
-    // - Extended (76-150) : <span><a href="...">Nom</a></span> (les CSS .stats-container :not(b) appliquent font-size: 90%)
-    // - Legacy (>150 / sheet) : <i style="opacity: 0.5;">Nom</i> (les CSS appliquent font-size: 90% et l'italique avec opacité 0.5)
-    const demonsListHtml = sortedDemons.length > 0 
-      ? sortedDemons.map((d, index) => {
-          const isLast = index === sortedDemons.length - 1;
-          const separator = isLast ? '' : ' - ';
-          
-          if (d.isMain) {
-            return `<b><a href="/demonlist/${d.position}/">${d.name}</a></b>${separator}`;
-          } else if (d.isExtended) {
-            return `<span><a href="/demonlist/${d.position}/">${d.name}</a></span>${separator}`;
-          } else if (d.isLegacy) {
-            return `<i style="font-size: 81%; opacity: 0.5;">${d.name}</i>${separator}`;
-          }
-          return `${d.name}${separator}`;
-        }).join('')
-      : 'None';
+    const hardestEl = document.getElementById('hardest');
+    if (hardestEl) {
+      hardestEl.innerHTML = stats.hardestDemon
+        ? formatDemonHtml(stats.hardestDemon, stats.activeList, false)
+        : "None";
+    }
 
-    const hardestLink = stats.hardestPosition 
-      ? `<a href="/demonlist/${stats.hardestPosition}/">${stats.hardest}</a>`
-      : `${stats.hardest}`;
+    const beatenEl = document.getElementById('beaten');
+    if (beatenEl) {
+      const alphabetical = [...stats.allDemons].sort((a, b) => a.name.localeCompare(b.name));
+      beatenEl.innerHTML = alphabetical.length > 0
+        ? alphabetical.map((d) => formatDemonHtml(d, stats.activeList, false)).join(' - ')
+        : "None";
+    }
 
-    // Structure DOM native 100% calquée sur l'inspecteur Pointercrate (format wPopoff)
-    flexCol.innerHTML = `
-      <div style="display: flex; align-items: center; justify-content: center; margin-bottom: 20px;">
-        <h3 id="player-name" style="font-size: 1.4em; overflow: hidden; margin: 0; display: flex; align-items: center; gap: 8px;">
-          <span class="flag-icon" title="France" style="background-image: url(&quot;/static/demonlist/images/flags/fr.svg&quot;); width: 28px; height: 20px; display: inline-block;"></span>
-          <span>${USER_NAME}</span>
-        </h3>
-      </div>
+    const renderTierList = (el, demons) => {
+      if (!el) return;
+      const byPos = [...demons].sort((a, b) => a.position - b.position);
+      el.innerHTML = byPos.length > 0
+        ? byPos.map((d) => formatDemonHtml(d, stats.activeList, true)).join(' - ')
+        : "None";
+    };
 
-      <div class="stats-container flex space">
-        <span>
-          <b>Demonlist rank</b>
-          <br>
-          <span id="rank">${stats.rank}</span>
-        </span>
-        <span>
-          <b>Demonlist score</b>
-          <br>
-          <span id="score">${stats.score.toFixed(2)}</span>
-        </span>
-      </div>
+    renderTierList(document.getElementById('main-beaten'), stats.mainDemons);
+    renderTierList(document.getElementById('extended-beaten'), stats.extendedDemons);
+    renderTierList(document.getElementById('legacy-beaten'), stats.legacyDemons);
 
-      <div class="stats-container flex space">
-        <span>
-          <b>Demonlist stats</b>
-          <br>
-          <span id="stats">${stats.mainCount} Main, ${stats.extendedCount} Extended, ${stats.legacyCount} Legacy</span>
-        </span>
-        <span>
-          <b>Hardest demon</b>
-          <br>
-          <span id="hardest">${hardestLink}</span>
-        </span>
-      </div>
-
-      <div class="stats-container flex space" style="display: block;">
-        <span>
-          <b>Demons completed</b>
-          <br>
-          <span id="beaten">${demonsListHtml}</span>
-        </span>
-      </div>
-
-      <div class="stats-container flex space">
-        <span>
-          <b>Demons created</b>
-          <br>
-          <span id="created">None</span>
-        </span>
-        <span>
-          <b>Demons published</b>
-          <br>
-          <span id="published">None</span>
-        </span>
-      </div>
-
-      <div class="stats-container flex space" style="display: block;">
-        <span>
-          <b>Demons verified</b>
-          <br>
-          <span id="verified">None</span>
-        </span>
-      </div>
-
-      <div class="stats-container flex space" style="display: block;">
-        <span>
-          <b>Progress on</b>
-          <br>
-          <span id="progress">None</span>
-        </span>
-      </div>
-    `;
+    for (const id of ['created', 'published', 'verified', 'progress']) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = "None";
+    }
   }
 
   function runEnhancements() {
