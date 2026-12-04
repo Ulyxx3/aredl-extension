@@ -1,5 +1,8 @@
 const DEFAULT_SHEET_URL = "https://docs.google.com/spreadsheets/d/1SWvuA9hZmD624AdBRoWJKKT4IxFwugRMgnxQLAJn3zg/edit?usp=sharing";
 
+// Compatibilité universelle Firefox (browser.*) et Chrome (chrome.*)
+const extAPI = typeof browser !== "undefined" && browser.runtime ? browser : chrome;
+
 document.addEventListener("DOMContentLoaded", async () => {
   const sheetUrlInput = document.getElementById("sheetUrl");
   const syncBtn = document.getElementById("syncBtn");
@@ -9,15 +12,15 @@ document.addEventListener("DOMContentLoaded", async () => {
   const lastSyncTimeEl = document.getElementById("lastSyncTime");
 
   // Load stored settings
-  const data = await chrome.storage.local.get(["sheetUrl", "aredlCompletedLevels", "lastSync"]);
+  const data = await extAPI.storage.local.get(["sheetUrl", "aredlCompletedLevels", "lastSync"]);
   
-  if (data.sheetUrl) {
+  if (data && data.sheetUrl) {
     sheetUrlInput.value = data.sheetUrl;
   } else {
     sheetUrlInput.value = DEFAULT_SHEET_URL;
   }
 
-  if (data.aredlCompletedLevels) {
+  if (data && data.aredlCompletedLevels) {
     displayStats(Object.keys(data.aredlCompletedLevels).length, data.lastSync);
   }
 
@@ -51,18 +54,22 @@ document.addEventListener("DOMContentLoaded", async () => {
       const count = Object.keys(levelsMap).length;
       const now = new Date().toLocaleString("fr-FR");
 
-      await chrome.storage.local.set({
+      await extAPI.storage.local.set({
         sheetUrl: url,
         aredlCompletedLevels: levelsMap,
         lastSync: now
       });
 
       // Transmettre le message aux tabs actifs s'ils sont sur aredl.net ou pointercrate.com
-      const tabs = await chrome.tabs.query({});
-      for (const t of tabs) {
-        if (t.url && (t.url.includes("aredl.net") || t.url.includes("pointercrate.com"))) {
-          chrome.tabs.sendMessage(t.id, { action: "RELOAD_STATS" }).catch(() => {});
+      try {
+        const tabs = await extAPI.tabs.query({});
+        for (const t of tabs) {
+          if (t.id && t.url && (t.url.includes("aredl.net") || t.url.includes("pointercrate.com"))) {
+            extAPI.tabs.sendMessage(t.id, { action: "RELOAD_STATS" }).catch(() => {});
+          }
         }
+      } catch (e) {
+        console.warn("Impossible de notifier les onglets :", e);
       }
 
       displayStats(count, now);
