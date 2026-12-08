@@ -41,15 +41,30 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
 
       const sheetId = sheetIdMatch[1];
+      const gidMatch = url.match(/[?#&]gid=(\d+)/);
+      const gid = gidMatch ? gidMatch[1] : "0";
       const csvUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv`;
+      const htmlUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/htmlview/sheet?gid=${gid}`;
 
-      const response = await fetch(csvUrl);
+      const [response, htmlResponse] = await Promise.all([
+        fetch(csvUrl),
+        fetch(htmlUrl).catch(() => null)
+      ]);
       if (!response.ok) {
         throw new Error("Impossible de récupérer les données du spreadsheet. Assurez-vous qu'il est accessible.");
       }
 
       const csvText = await response.text();
-      const levelsMap = parseSheetCSV(csvText);
+      let htmlLinksMap = {};
+      if (htmlResponse && htmlResponse.ok) {
+        try {
+          const htmlText = await htmlResponse.text();
+          htmlLinksMap = parseSheetHtmlLinks(htmlText);
+        } catch (e) {
+          console.warn("Impossible d'extraire les liens HTML du spreadsheet :", e);
+        }
+      }
+      const levelsMap = parseSheetCSV(csvText, htmlLinksMap);
 
       const count = Object.keys(levelsMap).length;
       const now = new Date().toLocaleString("fr-FR");
@@ -94,8 +109,67 @@ document.addEventListener("DOMContentLoaded", async () => {
     lastSyncTimeEl.textContent = lastSync || "Inconnu";
   }
 
+  function extractSafeUrl(rawHref) {
+    if (!rawHref) return "";
+    try {
+      let parsed = new URL(rawHref.trim());
+      if (parsed.hostname.endsWith("google.com") && parsed.pathname === "/url") {
+        const target = parsed.searchParams.get("q");
+        if (!target) return "";
+        parsed = new URL(target.trim());
+      }
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return parsed.toString();
+      }
+    } catch (e) {
+      return "";
+    }
+    return "";
+  }
+
+  function parseSheetHtmlLinks(htmlText) {
+    const linksMap = {};
+    if (!htmlText) return linksMap;
+
+    const doc = new DOMParser().parseFromString(htmlText, "text/html");
+    const rows = doc.querySelectorAll("tbody tr");
+    let linkIdx = 9; // Colonne J par défaut
+
+    for (const row of rows) {
+      const cells = row.querySelectorAll("td");
+      if (cells.length <= 1) continue;
+
+      const rawName = (cells[1].textContent || "").trim();
+      const lowerName = rawName.toLowerCase();
+
+      if (lowerName === "name") {
+        for (let c = 0; c < cells.length; c++) {
+          if ((cells[c].textContent || "").trim().toLowerCase() === "link") {
+            linkIdx = c;
+            break;
+          }
+        }
+        continue;
+      }
+
+      if (!rawName || lowerName === "moyenne" || lowerName === "top") continue;
+      if (cells.length <= linkIdx) continue;
+
+      const linkCell = cells[linkIdx];
+      const anchor = linkCell.querySelector("a[href]");
+      const candidate = anchor ? anchor.getAttribute("href") : (linkCell.textContent || "").trim();
+      const safeUrl = extractSafeUrl(candidate);
+
+      if (safeUrl) {
+        linksMap[lowerName] = safeUrl;
+      }
+    }
+
+    return linksMap;
+  }
+
   // Simple CSV Parser adapté à la structure du Spreadsheet AREDL
-  function parseSheetCSV(csvText) {
+  function parseSheetCSV(csvText, htmlLinksMap = {}) {
     const lines = parseCSVRows(csvText);
     if (lines.length < 3) return {};
 
@@ -107,6 +181,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     // Col 4: Enjoy
     // Col 5: Rating
     // Col 6: Note
+    // Col 9: Link (colonne J)
 
     const nameIdx = 1;
     const attemptsIdx = 2;
@@ -114,6 +189,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const enjoyIdx = 4;
     const ratingIdx = 5;
     const noteIdx = 6;
+    const linkIdx = 9;
 
     const levelsMap = {};
 
@@ -133,13 +209,18 @@ document.addEventListener("DOMContentLoaded", async () => {
         return "-";
       };
 
+      const htmlLink = htmlLinksMap[normalizedKey] || "";
+      const csvRawLink = linkIdx < row.length && row[linkIdx] ? row[linkIdx].trim() : "";
+      const link = htmlLink || extractSafeUrl(csvRawLink);
+
       levelsMap[normalizedKey] = {
         name: rawName,
         attempts: getVal(attemptsIdx),
         worstFail: getVal(worstFailIdx),
         enjoy: getVal(enjoyIdx),
         rating: getVal(ratingIdx),
-        note: getVal(noteIdx)
+        note: getVal(noteIdx),
+        link
       };
     }
 

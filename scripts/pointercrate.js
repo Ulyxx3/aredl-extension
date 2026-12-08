@@ -273,6 +273,7 @@
         ? calculateDemonPoints(pos, 100, matched.requirement || 100)
         : 0;
 
+      const rawLink = entry && typeof entry.link === "string" ? entry.link.trim() : "";
       const demonData = {
         id: matched.id,
         name: matched.name,
@@ -280,7 +281,8 @@
         points,
         isMain,
         isExtended,
-        isLegacy
+        isLegacy,
+        link: /^https?:\/\//i.test(rawLink) ? rawLink : null
       };
 
       allDemonsProcessed.push(demonData);
@@ -674,9 +676,13 @@
     });
   }
 
-  function formatDemonHtml(demon, activeList, dontStyle = false) {
-    const url = `/${activeList}/permalink/${demon.id}/`;
-    const link = `<a href="${url}">${escapeHtml(demon.name)}</a>`;
+  function formatDemonHtml(demon, activeList, dontStyle = false, useCustomLink = false) {
+    const customUrl = useCustomLink && demon.link && /^https?:\/\//i.test(demon.link)
+      ? demon.link
+      : null;
+    const url = customUrl || `/${activeList}/permalink/${demon.id}/`;
+    const attrs = customUrl ? ' target="_blank" rel="noopener noreferrer"' : "";
+    const link = `<a href="${escapeHtml(url)}"${attrs}>${escapeHtml(demon.name)}</a>`;
     if (dontStyle) return `<span>${link}</span>`;
     if (demon.isMain) return `<b>${link}</b>`;
     if (demon.isExtended) return `<span>${link}</span>`;
@@ -711,7 +717,7 @@
     const hardestEl = document.getElementById('hardest');
     if (hardestEl) {
       hardestEl.innerHTML = stats.hardestDemon
-        ? formatDemonHtml(stats.hardestDemon, stats.activeList, false)
+        ? formatDemonHtml(stats.hardestDemon, stats.activeList, false, false)
         : "None";
     }
 
@@ -719,7 +725,7 @@
     if (beatenEl) {
       const alphabetical = [...stats.allDemons].sort((a, b) => a.name.localeCompare(b.name));
       beatenEl.innerHTML = alphabetical.length > 0
-        ? alphabetical.map((d) => formatDemonHtml(d, stats.activeList, false)).join(' - ')
+        ? alphabetical.map((d) => formatDemonHtml(d, stats.activeList, false, true)).join(' - ')
         : "None";
     }
 
@@ -727,7 +733,7 @@
       if (!el) return;
       const byPos = [...demons].sort((a, b) => a.position - b.position);
       el.innerHTML = byPos.length > 0
-        ? byPos.map((d) => formatDemonHtml(d, stats.activeList, true)).join(' - ')
+        ? byPos.map((d) => formatDemonHtml(d, stats.activeList, true, true)).join(' - ')
         : "None";
     };
 
